@@ -28,11 +28,19 @@ EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY')
 if not EMERGENT_LLM_KEY:
     raise ValueError("EMERGENT_LLM_KEY not found in environment variables")
 
+# JWT Secret Key
+JWT_SECRET = os.environ.get('JWT_SECRET', 'your-secret-key-change-in-production')
+JWT_ALGORITHM = 'HS256'
+JWT_EXPIRATION_HOURS = 24
+
 # Create the main app without a prefix
 app = FastAPI()
 
 # Create a router with the /api prefix
 api_router = APIRouter(prefix="/api")
+
+# Security
+security = HTTPBearer()
 
 
 # Define Models
