@@ -117,10 +117,114 @@ class ContextResponse(BaseModel):
     response_time: float
 
 
+# Helper Functions
+def hash_password(password: str) -> str:
+    """Hash a password using bcrypt"""
+    return bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
+
+def verify_password(password: str, hashed: str) -> bool:
+    """Verify a password against its hash"""
+    return bcrypt.checkpw(password.encode('utf-8'), hashed.encode('utf-8'))
+
+def create_jwt_token(user_id: str, email: str) -> str:
+    """Create a JWT token for a user"""
+    expiration = datetime.now(timezone.utc) + timedelta(hours=JWT_EXPIRATION_HOURS)
+    payload = {
+        'user_id': user_id,
+        'email': email,
+        'exp': expiration
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)) -> dict:
+    """Get current user from JWT token"""
+    try:
+        token = credentials.credentials
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        user = await db.users.find_one({'id': payload['user_id']}, {'_id': 0})
+        if not user:
+            raise HTTPException(status_code=401, detail="User not found")
+        return user
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Token expired")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
 # Add your routes to the router instead of directly to app
 @api_router.get("/")
 async def root():
     return {"message": "Intelligent Travel Assistant API - Ready!"}
+
+# Authentication Endpoints
+@api_router.post("/auth/signup", response_model=AuthResponse)
+async def signup(user: UserSignup):
+    """Create a new user account"""
+    # Check if user already exists
+    existing_user = await db.users.find_one({'email': user.email})
+    if existing_user:
+        raise HTTPException(status_code=400, detail="Email already registered")
+    
+    # Create new user
+    user_id = str(uuid.uuid4())
+    hashed_password = hash_password(user.password)
+    
+    user_doc = {
+        'id': user_id,
+        'email': user.email,
+        'password': hashed_password,
+        'name': user.name,
+        'created_at': datetime.now(timezone.utc).isoformat()
+    }
+    
+    await db.users.insert_one(user_doc)
+    
+    # Create JWT token
+    token = create_jwt_token(user_id, user.email)
+    
+    # Return user and token
+    user_response = UserResponse(
+        id=user_id,
+        email=user.email,
+        name=user.name,
+        created_at=user_doc['created_at']
+    )
+    
+    return AuthResponse(token=token, user=user_response)
+
+@api_router.post("/auth/login", response_model=AuthResponse)
+async def login(credentials: UserLogin):
+    """Login with email and password"""
+    # Find user
+    user = await db.users.find_one({'email': credentials.email})
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    
+    # Verify password
+    if not verify_password(credentials.password, user['password']):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    
+    # Create JWT token
+    token = create_jwt_token(user['id'], user['email'])
+    
+    # Return user and token
+    user_response = UserResponse(
+        id=user['id'],
+        email=user['email'],
+        name=user['name'],
+        created_at=user['created_at']
+    )
+    
+    return AuthResponse(token=token, user=user_response)
+
+@api_router.get("/auth/me", response_model=UserResponse)
+async def get_me(current_user: dict = Depends(get_current_user)):
+    """Get current user information"""
+    return UserResponse(
+        id=current_user['id'],
+        email=current_user['email'],
+        name=current_user['name'],
+        created_at=current_user['created_at']
+    )
 
 @api_router.post("/status", response_model=StatusCheck)
 async def create_status_check(input: StatusCheckCreate):
