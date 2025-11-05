@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter
+from fastapi import FastAPI, APIRouter, HTTPException, Query
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -6,9 +6,10 @@ import os
 import logging
 from pathlib import Path
 from pydantic import BaseModel, Field, ConfigDict
-from typing import List
+from typing import List, Optional, Dict, Any
 import uuid
 from datetime import datetime, timezone
+from emergentintegrations.llm.chat import LlmChat, UserMessage
 
 
 ROOT_DIR = Path(__file__).parent
@@ -18,6 +19,11 @@ load_dotenv(ROOT_DIR / '.env')
 mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
+
+# Get Emergent LLM Key
+EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY')
+if not EMERGENT_LLM_KEY:
+    raise ValueError("EMERGENT_LLM_KEY not found in environment variables")
 
 # Create the main app without a prefix
 app = FastAPI()
@@ -37,10 +43,53 @@ class StatusCheck(BaseModel):
 class StatusCheckCreate(BaseModel):
     client_name: str
 
+# Translation Models
+class TranslationRequest(BaseModel):
+    text: str = Field(..., description="Text to translate")
+    target_language: str = Field(..., description="Target language for translation")
+
+class TranslationResponse(BaseModel):
+    original_text: str
+    translated_text: str
+    source_language: str
+    target_language: str
+    timestamp: str
+    response_time: float
+
+# Budget Models
+class BudgetRequest(BaseModel):
+    location: str = Field(..., description="Travel destination")
+    duration: int = Field(..., description="Duration in days")
+    preferences: str = Field(default="mid-range", description="Budget preferences")
+
+class BudgetBreakdown(BaseModel):
+    accommodation: float
+    food: float
+    transport: float
+    activities: float
+
+class BudgetResponse(BaseModel):
+    location: str
+    duration: int
+    total_estimated_cost: float
+    breakdown: BudgetBreakdown
+    currency: str
+    tips: List[str]
+    response_time: float
+
+# Context Models
+class ContextResponse(BaseModel):
+    query: str
+    context: str
+    suggestions: List[str]
+    average_costs: Dict[str, str]
+    response_time: float
+
+
 # Add your routes to the router instead of directly to app
 @api_router.get("/")
 async def root():
-    return {"message": "Hello World"}
+    return {"message": "Intelligent Travel Assistant API - Ready!"}
 
 @api_router.post("/status", response_model=StatusCheck)
 async def create_status_check(input: StatusCheckCreate):
@@ -65,6 +114,215 @@ async def get_status_checks():
             check['timestamp'] = datetime.fromisoformat(check['timestamp'])
     
     return status_checks
+
+# Translation Endpoint
+@api_router.post("/translate", response_model=TranslationResponse)
+async def translate_text(request: TranslationRequest):
+    """
+    Translate text from one language to another using AI
+    """
+    start_time = datetime.now()
+    
+    try:
+        # Create LLM chat instance
+        chat = LlmChat(
+            api_key=EMERGENT_LLM_KEY,
+            session_id=f"translate-{uuid.uuid4()}",
+            system_message=f"You are a professional translator. Translate the given text to {request.target_language}. Only provide the translated text, nothing else. Do not include explanations or notes."
+        ).with_model("openai", "gpt-4o-mini")
+        
+        # Create translation prompt
+        user_message = UserMessage(
+            text=f"Translate this text to {request.target_language}: '{request.text}'"
+        )
+        
+        # Get translation
+        translated_text = await chat.send_message(user_message)
+        
+        # Detect source language
+        detect_chat = LlmChat(
+            api_key=EMERGENT_LLM_KEY,
+            session_id=f"detect-{uuid.uuid4()}",
+            system_message="You are a language detector. Identify the language of the given text. Only respond with the language name, nothing else."
+        ).with_model("openai", "gpt-4o-mini")
+        
+        detect_message = UserMessage(text=f"What language is this: '{request.text}'")
+        source_language = await detect_chat.send_message(detect_message)
+        
+        # Calculate response time
+        end_time = datetime.now()
+        response_time = (end_time - start_time).total_seconds()
+        
+        return TranslationResponse(
+            original_text=request.text,
+            translated_text=translated_text.strip(),
+            source_language=source_language.strip(),
+            target_language=request.target_language,
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            response_time=round(response_time, 2)
+        )
+        
+    except Exception as e:
+        logging.error(f"Translation error: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Translation failed: {str(e)}")
+
+# Budget Planning Endpoint
+@api_router.post("/budget", response_model=BudgetResponse)
+async def estimate_budget(request: BudgetRequest):
+    """
+    Estimate travel budget for a destination
+    """
+    start_time = datetime.now()
+    
+    try:
+        # Create LLM chat instance
+        chat = LlmChat(
+            api_key=EMERGENT_LLM_KEY,
+            session_id=f"budget-{uuid.uuid4()}",
+            system_message="""You are a travel budget expert. Provide detailed budget estimates for travel destinations.
+            Return your response in this exact JSON format:
+            {
+                "accommodation": <number>,
+                "food": <number>,
+                "transport": <number>,
+                "activities": <number>,
+                "tips": ["tip1", "tip2", "tip3"]
+            }
+            Only return valid JSON, no additional text."""
+        ).with_model("openai", "gpt-4o-mini")
+        
+        # Create budget prompt
+        user_message = UserMessage(
+            text=f"""Estimate a {request.duration}-day trip budget for {request.location} with {request.preferences} preferences.
+            Provide daily costs in USD for: accommodation, food, transport, activities.
+            Also provide 3 money-saving tips."""
+        )
+        
+        # Get budget estimate
+        budget_response = await chat.send_message(user_message)
+        
+        # Parse the response
+        import json
+        try:
+            # Try to find JSON in the response
+            budget_data = json.loads(budget_response.strip().replace("```json", "").replace("```", "").strip())
+        except json.JSONDecodeError:
+            # If JSON parsing fails, provide default values
+            logging.warning("Failed to parse JSON response, using defaults")
+            budget_data = {
+                "accommodation": 80.0,
+                "food": 50.0,
+                "transport": 30.0,
+                "activities": 40.0,
+                "tips": [
+                    "Book accommodations in advance for better rates",
+                    "Use public transportation instead of taxis",
+                    "Eat at local restaurants for authentic and affordable meals"
+                ]
+            }
+        
+        # Calculate total based on duration
+        accommodation_total = budget_data.get("accommodation", 80) * request.duration
+        food_total = budget_data.get("food", 50) * request.duration
+        transport_total = budget_data.get("transport", 30) * request.duration
+        activities_total = budget_data.get("activities", 40) * request.duration
+        
+        total_cost = accommodation_total + food_total + transport_total + activities_total
+        
+        # Calculate response time
+        end_time = datetime.now()
+        response_time = (end_time - start_time).total_seconds()
+        
+        return BudgetResponse(
+            location=request.location,
+            duration=request.duration,
+            total_estimated_cost=round(total_cost, 2),
+            breakdown=BudgetBreakdown(
+                accommodation=round(accommodation_total, 2),
+                food=round(food_total, 2),
+                transport=round(transport_total, 2),
+                activities=round(activities_total, 2)
+            ),
+            currency="USD",
+            tips=budget_data.get("tips", ["Book in advance", "Use public transport", "Try local food"]),
+            response_time=round(response_time, 2)
+        )
+        
+    except Exception as e:
+        logging.error(f"Budget estimation error: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Budget estimation failed: {str(e)}")
+
+# Context/Guide Endpoint
+@api_router.get("/context", response_model=ContextResponse)
+async def get_context(query: str = Query(..., description="Travel-related query")):
+    """
+    Get contextual travel information and tips
+    """
+    start_time = datetime.now()
+    
+    try:
+        # Create LLM chat instance
+        chat = LlmChat(
+            api_key=EMERGENT_LLM_KEY,
+            session_id=f"context-{uuid.uuid4()}",
+            system_message="""You are a knowledgeable travel guide. Provide helpful, contextual information about travel destinations, local customs, and practical tips.
+            Return your response in this exact JSON format:
+            {
+                "context": "detailed information about the query",
+                "suggestions": ["suggestion1", "suggestion2", "suggestion3"],
+                "average_costs": {"item1": "cost1", "item2": "cost2"}
+            }
+            Only return valid JSON, no additional text."""
+        ).with_model("openai", "gpt-4o-mini")
+        
+        # Create context prompt
+        user_message = UserMessage(
+            text=f"""Provide travel context and information for: '{query}'
+            Include:
+            1. Detailed contextual information
+            2. 3-5 practical suggestions
+            3. Average costs for relevant items (e.g., meal, coffee, transport)"""
+        )
+        
+        # Get context
+        context_response = await chat.send_message(user_message)
+        
+        # Parse the response
+        import json
+        try:
+            context_data = json.loads(context_response.strip().replace("```json", "").replace("```", "").strip())
+        except json.JSONDecodeError:
+            # If JSON parsing fails, provide default values
+            logging.warning("Failed to parse JSON response, using defaults")
+            context_data = {
+                "context": f"Information about {query}: This is a popular travel destination with many attractions and local experiences.",
+                "suggestions": [
+                    "Research local customs before visiting",
+                    "Learn a few basic phrases in the local language",
+                    "Try authentic local cuisine"
+                ],
+                "average_costs": {
+                    "meal": "$10-20",
+                    "coffee": "$3-5",
+                    "local transport": "$2-5"
+                }
+            }
+        
+        # Calculate response time
+        end_time = datetime.now()
+        response_time = (end_time - start_time).total_seconds()
+        
+        return ContextResponse(
+            query=query,
+            context=context_data.get("context", f"Information about {query}"),
+            suggestions=context_data.get("suggestions", ["Explore local markets", "Try street food", "Visit early morning"]),
+            average_costs=context_data.get("average_costs", {"meal": "$10-15"}),
+            response_time=round(response_time, 2)
+        )
+        
+    except Exception as e:
+        logging.error(f"Context retrieval error: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Context retrieval failed: {str(e)}")
 
 # Include the router in the main app
 app.include_router(api_router)
